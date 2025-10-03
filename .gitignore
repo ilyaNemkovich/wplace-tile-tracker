@@ -1,0 +1,12 @@
+# Ignore all files by default
+*
+
+# But keep the tile tracker script
+!WPlace tile tracker-1.0-fixed.user.js
+
+# Keep this gitignore file itself
+!.gitignore
+
+# Keep any README or documentation files (optional)
+!README.md
+!*.md
