@@ -1,12 +1,53 @@
 // ==UserScript==
 // @name         WPlace Tile Tracker
-// @namespace    wplace.tile.tracker
-// @version      1.0
-// @description  Simple tile tracking for WPlace - click to add/remove tiles for pixel overlay
+// @namespace    https://github.com/ilyaNemkovich/wplace-tile-tracker
+// @version      1.0.0
+// @description  Advanced tile monitoring and difference detection for WPlace.live with Blue Marble-style overlay rendering, multi-area selection, and zoom editing capabilities
+// @author       ilyaNemkovich
 // @match        https://wplace.live/*
+// @match        https://*.wplace.live/*
 // @grant        none
 // @run-at       document-start
+// @license      MIT
+// @homepageURL  https://github.com/ilyaNemkovich/wplace-tile-tracker
+// @supportURL   https://github.com/ilyaNemkovich/wplace-tile-tracker/issues
+// @downloadURL  https://github.com/ilyaNemkovich/wplace-tile-tracker/raw/main/WPlace%20tile%20tracker-1.0-fixed.user.js
+// @updateURL    https://github.com/ilyaNemkovich/wplace-tile-tracker/raw/main/WPlace%20tile%20tracker-1.0-fixed.user.js
+// @icon         data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAACXBIWXMAAA7EAAAOxAGVKw4bAAAAB3RJTUUH5woDDC0fJ2nB6AAAAkpJREFUWIXt1k9IU2EYBvDnzm7mP7IkLcFoEBFBJBAURRBBEERQBBFEEERQBBFEEERQBBFEEERQBBFEEERQBBFEEERQBBFEEERQBBFEEERQBBFEEERQBBFEEERQBBFEEERQBH
 // ==/UserScript==
+
+/*
+ * WPlace Tile Tracker v1.0.0
+ * 
+ * FEATURES:
+ * ✅ Blue Marble-style tile interception and overlay rendering
+ * ✅ Real-time difference detection with visual indicators
+ * ✅ Multiple area selection per tile with precision zoom editing
+ * ✅ Persistent storage across browser sessions
+ * ✅ Interactive tile editor with pan and zoom controls
+ * ✅ Color-coded area management and individual deletion
+ * 
+ * USAGE:
+ * 1. Click "Start Detect" to discover tiles while browsing
+ * 2. Save interesting tiles as references by clicking the save button
+ * 3. Use the ✏️ edit button to select specific areas of interest
+ * 4. Zoom and pan in the editor for pixel-perfect area selection
+ * 5. The script automatically highlights differences in your selected areas
+ * 
+ * CONTROLS:
+ * - Detect Mode: Browse map to find tiles → Save as references
+ * - Edit Mode: Select multiple rectangular areas per tile
+ * - Pan Mode: Move around zoomed images (toggle with Pan button)  
+ * - Zoom: Mouse wheel or +/- buttons for precision editing
+ * 
+ * VISUAL INDICATORS:
+ * - Red circles: Pixels that should be removed
+ * - Colored pixels: Missing pixels or color changes that need fixing
+ * - Multiple colored rectangles: Different areas within same tile
+ * 
+ * Created by: ilyaNemkovich
+ * Repository: https://github.com/ilyaNemkovich/wplace-tile-tracker
+ */
 
 (function(){
   'use strict';

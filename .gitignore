@@ -7,6 +7,5 @@
 # Keep this gitignore file itself
 !.gitignore
 
-# Keep any README or documentation files (optional)
+# Keep documentation files
 !README.md
-!*.md
