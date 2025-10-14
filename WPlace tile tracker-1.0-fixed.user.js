@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WPlace Tile Tracker
 // @namespace    https://github.com/ilyaNemkovich/wplace-tile-tracker
-// @version      1.0.0
+// @version      1.0.1
 // @description  Advanced tile monitoring and difference detection for WPlace.live with Blue Marble-style overlay rendering, multi-area selection, and zoom editing capabilities
 // @author       ilyaNemkovich
 // @match        https://wplace.live/*
@@ -17,7 +17,7 @@
 // ==/UserScript==
 
 /*
- * WPlace Tile Tracker v1.0.0
+ * WPlace Tile Tracker v1.0.1
  * 
  * FEATURES:
  * ✅ Blue Marble-style tile interception and overlay rendering
@@ -61,6 +61,22 @@
   let savedTiles = new Map(); // tileKey -> {x, y, savedImageBlob, enabled, savedAt} - Saved reference tiles
   let isDetectMode = false; // Detect mode for tile detection
 
+  // Helper function to convert array buffer to base64 (avoids stack overflow)
+  const arrayBufferToBase64 = (buffer) => {
+    const bytes = new Uint8Array(buffer);
+    const len = bytes.length;
+    let binary = '';
+    
+    // Process in chunks to avoid stack overflow
+    const chunkSize = 8192;
+    for (let i = 0; i < len; i += chunkSize) {
+      const chunk = bytes.subarray(i, Math.min(i + chunkSize, len));
+      binary += String.fromCharCode.apply(null, chunk);
+    }
+    
+    return btoa(binary);
+  };
+
   // Persistence functions
   const saveTilesToStorage = async () => {
     try {
@@ -71,8 +87,7 @@
         let imageData = null;
         if (tileData.savedImageBlob) {
           const arrayBuffer = await tileData.savedImageBlob.arrayBuffer();
-          const base64String = btoa(String.fromCharCode(...new Uint8Array(arrayBuffer)));
-          imageData = base64String;
+          imageData = arrayBufferToBase64(arrayBuffer);
         }
         
         tilesToSave[tileKey] = {
@@ -85,10 +100,26 @@
         };
       }
       
-      localStorage.setItem('wplace-saved-tiles', JSON.stringify(tilesToSave));
-      console.log(`💾 Saved ${savedTiles.size} reference tiles to storage with image data`);
+      const dataToSave = JSON.stringify(tilesToSave);
+      localStorage.setItem('wplace-saved-tiles', dataToSave);
+      console.log(`💾 Saved ${savedTiles.size} reference tiles to storage (${Math.round(dataToSave.length / 1024)}KB)`);
+      
+      // Verify save was successful by reading it back
+      const verification = localStorage.getItem('wplace-saved-tiles');
+      if (!verification) {
+        console.error('❌ CRITICAL: Save verification failed - data not in localStorage!');
+        alert('Failed to save tiles! Check browser console for details.');
+      } else {
+        console.log('✅ Save verification successful');
+      }
     } catch (error) {
-      console.error('Failed to save tiles to storage:', error);
+      console.error('❌ Failed to save tiles to storage:', error);
+      if (error.name === 'QuotaExceededError') {
+        alert('Storage quota exceeded! Try saving fewer tiles or clear browser data.');
+      } else {
+        alert('Failed to save tiles: ' + error.message);
+      }
+      throw error; // Re-throw to let caller know save failed
     }
   };
 
@@ -336,22 +367,30 @@
           saveBtn.style.cursor = 'pointer';
           saveBtn.title = 'Save as reference tile';
           
-          const saveThisTile = () => {
+          const saveThisTile = async () => {
             // Save this tile as a reference
             savedTiles.set(tileKey, {
               x: tileData.x,
               y: tileData.y,
               savedImageBlob: tileData.imageBlob, // Save current state as reference
               enabled: true,
-              savedAt: Date.now()
+              savedAt: Date.now(),
+              selectedAreas: [] // Initialize empty selectedAreas array for persistence
             });
             
             panel.updateDetectedList();
             panel.updateTileList();
             panel.updateTileCounter(detectedTiles.size, savedTiles.size);
-            saveTilesToStorage();
-            panel.updateStatus(`Saved tile (${tileData.x}, ${tileData.y}) as reference`, '#4CAF50');
-            console.log(`💾 Saved tile ${tileKey} as reference`);
+            
+            // Wait for save to complete
+            try {
+              await saveTilesToStorage();
+              panel.updateStatus(`✅ Saved tile (${tileData.x}, ${tileData.y}) as reference`, '#4CAF50');
+              console.log(`💾 Saved tile ${tileKey} as reference`);
+            } catch (error) {
+              panel.updateStatus(`❌ Failed to save tile (${tileData.x}, ${tileData.y})`, '#f44336');
+              console.error(`Failed to save tile ${tileKey}:`, error);
+            }
           };
 
           saveBtn.addEventListener('click', saveThisTile);
@@ -388,10 +427,10 @@
           checkbox.type = 'checkbox';
           checkbox.checked = tileData.enabled;
           checkbox.style.cursor = 'pointer';
-          checkbox.addEventListener('change', () => {
+          checkbox.addEventListener('change', async () => {
             tileData.enabled = checkbox.checked;
             panel.updateTileList();
-            saveTilesToStorage();
+            await saveTilesToStorage();
             console.log(`Saved tile ${tileKey} ${checkbox.checked ? 'enabled' : 'disabled'}`);
           });
 
@@ -437,12 +476,12 @@
           removeBtn.style.height = '18px';
           removeBtn.style.fontSize = '10px';
           removeBtn.style.cursor = 'pointer';
-          removeBtn.addEventListener('click', () => {
+          removeBtn.addEventListener('click', async () => {
             savedTiles.delete(tileKey);
             panel.updateTileList();
             panel.updateDetectedList();
             panel.updateTileCounter(detectedTiles.size, savedTiles.size);
-            saveTilesToStorage();
+            await saveTilesToStorage();
             console.log(`Saved tile ${tileKey} removed`);
           });
 
@@ -900,10 +939,10 @@
     saveBtn.style.borderRadius = '4px';
     saveBtn.style.cursor = 'pointer';
     saveBtn.style.fontFamily = 'monospace';
-    saveBtn.addEventListener('click', () => {
+    saveBtn.addEventListener('click', async () => {
       // Update the saved tile data
       savedTiles.set(tileKey, tileData);
-      saveTilesToStorage();
+      await saveTilesToStorage();
       panel.updateTileList();
       modal.remove();
       console.log(`💾 Saved ${tileData.selectedAreas.length} areas for ${tileKey}`);
