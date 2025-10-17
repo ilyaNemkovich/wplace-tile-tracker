@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WPlace Tile Tracker
 // @namespace    https://github.com/ilyaNemkovich/wplace-tile-tracker
-// @version      1.2.0
+// @version      1.2.1
 // @description  Advanced tile monitoring with customizable batch size - control how many pixels to paint per request (1-1000, default 10). Single-batch mode for stable operation.
 // @author       ilyaNemkovich
 // @match        https://wplace.live/*
@@ -17,7 +17,7 @@
 // ==/UserScript==
 
 /*
- * WPlace Tile Tracker v1.2.0
+ * WPlace Tile Tracker v1.2.1
  * 
  * FEATURES:
  * ✅ Blue Marble-style tile interception and overlay rendering
@@ -176,7 +176,6 @@
   let savedTiles = new Map();
   let isDetectMode = false;
   let pixelDifferences = new Map();
-  let capturedToken = null;
   let capturedFingerprint = null;
   let capturedPawtectToken = null;
   let capturedHeaders = null;
@@ -1150,7 +1149,6 @@
       });
       
       // Clear auth tokens after successful batch (require fresh paint for next batch)
-      capturedToken = null;
       capturedFingerprint = null;
       capturedPawtectToken = null;
       capturedHeaders = null;
@@ -1162,7 +1160,6 @@
       
     } else {
       // Failed to paint - clear auth tokens and waiting mode
-      capturedToken = null;
       capturedFingerprint = null;
       capturedPawtectToken = null;
       capturedHeaders = null;
@@ -1184,8 +1181,8 @@
 
   const paintTileBatch = async (tileX, tileY, pixelsByColor) => {
     try {
-      // Check if we have the required tokens
-      if (!capturedToken || !capturedFingerprint || !capturedPawtectToken) {
+      // Check if we have the required tokens (fp and pawtect-token)
+      if (!capturedFingerprint || !capturedPawtectToken) {
         return { success: false, painted: 0, error: 'auth', message: 'Missing auth tokens' };
       }
       
@@ -1202,11 +1199,10 @@
         });
       });
       
-      // Prepare the payload
+      // Prepare the payload (WPlace only uses fp, not t)
       const payload = {
         colors: colors,
         coords: coords,
-        t: capturedToken,
         fp: capturedFingerprint
       };
       
@@ -1345,32 +1341,46 @@
     // Capture tokens from pixel paint requests BEFORE sending
     if (typeof url === 'string' && url.includes('/s0/pixel/')) {
       try {
+        // Capture headers (pawtect-token)
         if (init?.headers) {
           capturedHeaders = {...init.headers};
           if (init.headers['x-pawtect-token']) {
             capturedPawtectToken = init.headers['x-pawtect-token'];
           }
         }
+        
+        // Capture body tokens (fingerprint)
         if (init?.body) {
           try {
             const payload = JSON.parse(init.body);
-            if (payload.t) capturedToken = payload.t;
-            if (payload.fp) capturedFingerprint = payload.fp;
-          } catch (e) {}
-        }
-        
-        // If we have all tokens and we're in waiting mode, auto-send the batch!
-        if (capturedToken && capturedFingerprint && capturedPawtectToken) {
-          if (isWaitingForAuth) {
-            isWaitingForAuth = false;
-            panel.autoSelectBtn.textContent = '⏳ Processing...';
-            
-            // Send batch after a short delay to ensure manual paint completes
-            setTimeout(async () => {
-              await sendSingleBatch();
-            }, 500);
+            if (payload.fp) {
+              capturedFingerprint = payload.fp;
+            }
+          } catch (e) {
+            console.error('Failed to parse body:', e);
           }
         }
+        
+        // Check if we should auto-send batch (after capturing all tokens)
+        // WPlace uses fp (fingerprint) and x-pawtect-token for authentication
+        const shouldSendBatch = isWaitingForAuth && !!capturedFingerprint && !!capturedPawtectToken;
+        
+        if (shouldSendBatch) {
+          isWaitingForAuth = false;
+          panel.autoSelectBtn.textContent = '⏳ Processing...';
+        }
+        
+        // Let the manual paint request complete first
+        const response = await origFetch.apply(this, arguments);
+        
+        // After manual paint completes, send the batch
+        if (shouldSendBatch) {
+          setTimeout(async () => {
+            await sendSingleBatch();
+          }, 500);
+        }
+        
+        return response;
       } catch (e) {
         console.error('Error capturing tokens:', e);
       }
@@ -1684,5 +1694,5 @@
     initUI();
   }
 
-  console.log('🎯 WPlace Tile Tracker v1.2.0');
+  console.log('🎯 WPlace Tile Tracker v1.2.1');
 })();
