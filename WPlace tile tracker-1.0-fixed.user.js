@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         WPlace Tile Tracker
 // @namespace    https://github.com/ilyaNemkovich/wplace-tile-tracker
-// @version      1.1.0
-// @description  Advanced tile monitoring with customizable batch size - control how many pixels to paint per request (1-1000)
+// @version      1.2.0
+// @description  Advanced tile monitoring with customizable batch size - control how many pixels to paint per request (1-1000, default 10). Single-batch mode for stable operation.
 // @author       ilyaNemkovich
 // @match        https://wplace.live/*
 // @match        https://*.wplace.live/*
@@ -17,7 +17,7 @@
 // ==/UserScript==
 
 /*
- * WPlace Tile Tracker v1.1.0
+ * WPlace Tile Tracker v1.2.0
  * 
  * FEATURES:
  * ✅ Blue Marble-style tile interception and overlay rendering
@@ -28,7 +28,6 @@
  * ✅ Intelligent multi-color batch painting (all colors on same tile in one request)
  * ✅ Customizable batch size (1-1000 pixels per request)
  * ✅ Automatic pixel restoration with API authentication
- * ✅ Cloudflare-aware delays to avoid anti-bot detection
  * 
  * USAGE:
  * 1. Click "Start Detect" to discover tiles while browsing
@@ -36,16 +35,18 @@
  * 3. Use the ✏️ edit button to select specific areas of interest
  * 4. Zoom and pan in the editor for pixel-perfect area selection
  * 5. The script automatically highlights differences in your selected areas
- * 6. Adjust batch size (default 200) for your needs
- * 7. Paint ONE pixel manually to capture auth tokens
- * 8. Click "Auto-Select" to automatically restore all differences
+ * 6. Adjust batch size (default 10) for your needs
+ * 7. Click "Paint Batch" button (enters waiting mode)
+ * 8. Paint ONE pixel manually → batch sends automatically
+ * 9. Repeat: Click button → Paint 1 pixel → Batch sends (one manual paint per batch)
  * 
  * CONTROLS:
  * - Detect Mode: Browse map to find tiles → Save as references
  * - Edit Mode: Select multiple rectangular areas per tile
  * - Pan Mode: Move around zoomed images (toggle with Pan button)
  * - Zoom: Mouse wheel or +/- buttons for precision editing
- * - Batch Size: Adjust pixels per request (1-1000, default 200)
+ * - Batch Size: Adjust pixels per request (1-1000, default 10)
+ * - Paint Batch: Click → enters waiting mode → paint 1 pixel → batch auto-sends
  * 
  * VISUAL INDICATORS:
  * - Red circles: Pixels that should be removed (eraser)
@@ -59,7 +60,6 @@
 (function(){
   'use strict';
 
-  // Inject CSS styles to reduce inline styling
   const style = document.createElement('style');
   style.textContent = `
     #tile-tracker-panel {
@@ -82,19 +82,6 @@
       font-weight: bold;
       font-size: 14px;
       color: #4CAF50;
-    }
-    .tt-status {
-      margin-bottom: 8px;
-      padding: 4px;
-      background: rgba(255,255,255,0.1);
-      border-radius: 4px;
-      text-align: center;
-    }
-    .tt-counter {
-      margin-bottom: 8px;
-      text-align: center;
-      font-size: 11px;
-      color: #aaf;
     }
     .tt-section {
       margin-bottom: 10px;
@@ -182,44 +169,40 @@
   `;
   document.head.appendChild(style);
 
-  // Blue Marble style constants
-  const TILE_SIZE = 1000; // WPlace tile size
-  const SCALE_FACTOR = 3; // Blue Marble uses 3x scaling
+  const TILE_SIZE = 1000;
+  const SCALE_FACTOR = 3;
 
-  // Tile tracking storage
-  let detectedTiles = new Map(); // tileKey -> {x, y, imageBlob, lastSeen} - Latest tiles from WPlace
-  let savedTiles = new Map(); // tileKey -> {x, y, savedImageBlob, enabled, savedAt} - Saved reference tiles
-  let isDetectMode = false; // Detect mode for tile detection
+  let detectedTiles = new Map();
+  let savedTiles = new Map();
+  let isDetectMode = false;
+  let pixelDifferences = new Map();
+  let capturedToken = null;
+  let capturedFingerprint = null;
+  let capturedPawtectToken = null;
+  let capturedHeaders = null;
+  let isWaitingForAuth = false;
 
-  // Helper function to convert array buffer to base64 (avoids stack overflow)
   const arrayBufferToBase64 = (buffer) => {
     const bytes = new Uint8Array(buffer);
     const len = bytes.length;
     let binary = '';
-    
-    // Process in chunks to avoid stack overflow
     const chunkSize = 8192;
     for (let i = 0; i < len; i += chunkSize) {
       const chunk = bytes.subarray(i, Math.min(i + chunkSize, len));
       binary += String.fromCharCode.apply(null, chunk);
     }
-    
     return btoa(binary);
   };
 
-  // Persistence functions
   const saveTilesToStorage = async () => {
     try {
       const tilesToSave = {};
-      
       for (const [tileKey, tileData] of savedTiles.entries()) {
-        // Convert blob to base64 for storage
         let imageData = null;
         if (tileData.savedImageBlob) {
           const arrayBuffer = await tileData.savedImageBlob.arrayBuffer();
           imageData = arrayBufferToBase64(arrayBuffer);
         }
-        
         tilesToSave[tileKey] = {
           x: tileData.x,
           y: tileData.y,
@@ -229,27 +212,15 @@
           selectedAreas: tileData.selectedAreas || []
         };
       }
-      
-      const dataToSave = JSON.stringify(tilesToSave);
-      localStorage.setItem('wplace-saved-tiles', dataToSave);
-      console.log(`💾 Saved ${savedTiles.size} reference tiles to storage (${Math.round(dataToSave.length / 1024)}KB)`);
-      
-      // Verify save was successful by reading it back
-      const verification = localStorage.getItem('wplace-saved-tiles');
-      if (!verification) {
-        console.error('❌ CRITICAL: Save verification failed - data not in localStorage!');
-        alert('Failed to save tiles! Check browser console for details.');
-      } else {
-        console.log('✅ Save verification successful');
+      localStorage.setItem('wplace-saved-tiles', JSON.stringify(tilesToSave));
+      if (!localStorage.getItem('wplace-saved-tiles')) {
+        console.error('Save failed');
+        alert('Failed to save tiles!');
       }
     } catch (error) {
-      console.error('❌ Failed to save tiles to storage:', error);
-      if (error.name === 'QuotaExceededError') {
-        alert('Storage quota exceeded! Try saving fewer tiles or clear browser data.');
-      } else {
-        alert('Failed to save tiles: ' + error.message);
-      }
-      throw error; // Re-throw to let caller know save failed
+      console.error('Failed to save tiles:', error);
+      alert(error.name === 'QuotaExceededError' ? 'Storage quota exceeded!' : 'Failed to save tiles: ' + error.message);
+      throw error;
     }
   };
 
@@ -264,9 +235,7 @@
       for (const [tileKey, tileData] of Object.entries(savedTileData)) {
         try {
           let imageBlob = null;
-          
           if (tileData.imageData) {
-            // Load from stored base64 data
             const binaryString = atob(tileData.imageData);
             const bytes = new Uint8Array(binaryString.length);
             for (let i = 0; i < binaryString.length; i++) {
@@ -274,21 +243,14 @@
             }
             imageBlob = new Blob([bytes], { type: 'image/png' });
           } else {
-            // Fallback: re-fetch from server (for old saved tiles)
-            const tileUrl = `https://backend.wplace.live/s0/tiles/${tileData.x}/${tileData.y}.png`;
-            const response = await fetch(tileUrl);
-            if (response.ok) {
-              imageBlob = await response.blob();
-            }
+            const response = await fetch(`https://backend.wplace.live/s0/tiles/${tileData.x}/${tileData.y}.png`);
+            if (response.ok) imageBlob = await response.blob();
           }
-          
           if (imageBlob) {
-            // Handle migration from old selectedArea to new selectedAreas
             let selectedAreas = tileData.selectedAreas || [];
             if (tileData.selectedArea && selectedAreas.length === 0) {
-              selectedAreas = [tileData.selectedArea]; // Migrate old single area
+              selectedAreas = [tileData.selectedArea];
             }
-            
             savedTiles.set(tileKey, {
               x: tileData.x,
               y: tileData.y,
@@ -307,16 +269,12 @@
       if (loadedCount > 0 && panelRef) {
         panelRef.updateDetectedList();
         panelRef.updateTileList();
-        panelRef.updateTileCounter(detectedTiles.size, savedTiles.size);
-        panelRef.updateStatus(`Loaded ${loadedCount} saved reference tiles`, '#4CAF50');
-        console.log(`📂 Loaded ${loadedCount} saved reference tiles from storage`);
       }
     } catch (error) {
       console.error('Failed to load tiles from storage:', error);
     }
   };
 
-  // Helper function to create buttons with consistent styling
   const createButton = (text, className = 'tt-btn-primary', options = {}) => {
     const btn = document.createElement('button');
     btn.textContent = text;
@@ -325,53 +283,35 @@
     return btn;
   };
 
-  // Helper to check if point is in any selected areas
   const isInSelectedAreas = (x, y, areas) => {
-    if (!areas || areas.length === 0) return true; // No areas = check whole tile
+    if (!areas || areas.length === 0) return true;
     return areas.some(area => x >= area.x1 && x < area.x2 && y >= area.y1 && y < area.y2);
   };
 
-  // UI Panel
   const panel = (() => {
     const p = document.createElement('div');
     p.id = 'tile-tracker-panel';
 
-    // Header
     const header = document.createElement('div');
     header.className = 'tt-header';
-    header.textContent = '🎯 WPlace Tile Tracker';
+    header.textContent = 'Tile Tracker';
     p.appendChild(header);
 
-    // Status indicator
-    const status = document.createElement('div');
-    status.id = 'tracker-status';
-    status.className = 'tt-status';
-    status.textContent = 'Ready. Use "Start Detect" to find tiles for saving.';
-    p.appendChild(status);
-
-    // Tile counter
-    const tileCounter = document.createElement('div');
-    tileCounter.className = 'tt-counter';
-    tileCounter.textContent = 'Detected: 0 | Saved: 0';
-    p.appendChild(tileCounter);
-
-    // Detected tiles section
     const detectedSection = document.createElement('div');
     detectedSection.className = 'tt-section';
+    detectedSection.style.display = 'none'; // Hidden by default
     
     const detectedHeader = document.createElement('div');
     detectedHeader.className = 'tt-section-header';
-    detectedHeader.textContent = '🔍 Detected Tiles (Click to Save):';
+    detectedHeader.textContent = 'Detected:';
     detectedSection.appendChild(detectedHeader);
 
     const detectedList = document.createElement('div');
     detectedList.id = 'detected-list';
     detectedList.className = 'tt-list';
     detectedSection.appendChild(detectedList);
-    
     p.appendChild(detectedSection);
 
-    // Controls
     const controls = document.createElement('div');
     controls.style.marginBottom = '10px';
     controls.style.display = 'flex';
@@ -383,13 +323,12 @@
       style: { width: '100%' }
     });
 
-    const autoSelectBtn = createButton('🎨 Auto-Select (0)', 'tt-btn-purple', {
+    const autoSelectBtn = createButton('Paint (0)', 'tt-btn-purple', {
       id: 'auto-select-btn',
       disabled: true,
       style: { width: '100%' }
     });
 
-    // Batch size input container
     const batchSizeContainer = document.createElement('div');
     batchSizeContainer.style.display = 'flex';
     batchSizeContainer.style.alignItems = 'center';
@@ -406,14 +345,13 @@
     const batchSizeInput = document.createElement('input');
     batchSizeInput.type = 'number';
     batchSizeInput.id = 'batch-size-input';
-    batchSizeInput.value = '200';
+    batchSizeInput.value = '10';
     batchSizeInput.min = '1';
     batchSizeInput.max = '1000';
     batchSizeInput.className = 'tt-input';
     batchSizeInput.style.width = '80px';
     batchSizeInput.style.textAlign = 'center';
 
-    // Add input validation
     batchSizeInput.addEventListener('input', (e) => {
       let value = parseInt(e.target.value);
       if (isNaN(value) || value < 1) {
@@ -423,10 +361,9 @@
       }
     });
 
-    // Add blur validation (when user leaves the field)
     batchSizeInput.addEventListener('blur', (e) => {
       if (!e.target.value) {
-        e.target.value = '200'; // Reset to default if empty
+        e.target.value = '10'; // Reset to default if empty
       }
     });
 
@@ -445,14 +382,13 @@
     controls.appendChild(batchSizeContainer);
     p.appendChild(controls);
 
-    // Tile list
     const tileListContainer = document.createElement('div');
     tileListContainer.className = 'tt-tile-list';
 
     const tileListHeader = document.createElement('div');
     tileListHeader.className = 'tt-section-header';
     tileListHeader.style.color = '#4CAF50';
-    tileListHeader.textContent = '💾 Saved Reference Tiles:';
+    tileListHeader.textContent = 'Saved:';
     tileListContainer.appendChild(tileListHeader);
 
     const tileList = document.createElement('div');
@@ -463,43 +399,33 @@
 
     return {
       element: p,
-      status: status,
       detectBtn: detectBtn,
       autoSelectBtn: autoSelectBtn,
       batchSizeInput: batchSizeInput,
       tileList: tileList,
       detectedList: detectedList,
-      tileCounter: tileCounter,
-      updateStatus: (text, color = '#fff') => {
-        status.textContent = text;
-        status.style.color = color;
-      },
-      updateTileCounter: (detectedCount, savedCount) => {
-        tileCounter.textContent = `Detected: ${detectedCount} | Saved: ${savedCount}`;
-      },
+      detectedSection: detectedSection,
       updateAutoSelectBtn: (count) => {
-        autoSelectBtn.textContent = `🎨 Auto-Select (${count})`;
+        if (isWaitingForAuth) return;
+        autoSelectBtn.textContent = `Paint (${count})`;
         autoSelectBtn.disabled = count === 0;
       },
       updateDetectedList: () => {
         detectedList.innerHTML = '';
         
         if (!isDetectMode) {
-          const offMsg = document.createElement('div');
-          offMsg.style.color = '#999';
-          offMsg.style.fontStyle = 'italic';
-          offMsg.style.fontSize = '10px';
-          offMsg.textContent = 'Enable "Start Detect" to find tiles for saving...';
-          detectedList.appendChild(offMsg);
+          detectedSection.style.display = 'none';
           return;
         }
+        
+        detectedSection.style.display = 'block';
         
         if (detectedTiles.size === 0) {
           const emptyMsg = document.createElement('div');
           emptyMsg.style.color = '#999';
           emptyMsg.style.fontStyle = 'italic';
           emptyMsg.style.fontSize = '10px';
-          emptyMsg.textContent = 'Browse map to detect tiles...';
+          emptyMsg.textContent = 'Browse to detect';
           detectedList.appendChild(emptyMsg);
           return;
         }
@@ -515,32 +441,25 @@
           tileInfo.textContent = `Tile (${tileData.x}, ${tileData.y})`;
 
           const saveBtn = createButton('💾', 'tt-btn-primary tt-btn-small', {
-            title: 'Save as reference tile'
+            title: 'Save'
           });
           
           const saveThisTile = async () => {
-            // Save this tile as a reference
             savedTiles.set(tileKey, {
               x: tileData.x,
               y: tileData.y,
-              savedImageBlob: tileData.imageBlob, // Save current state as reference
+              savedImageBlob: tileData.imageBlob,
               enabled: true,
               savedAt: Date.now(),
-              selectedAreas: [] // Initialize empty selectedAreas array for persistence
+              selectedAreas: []
             });
             
             panel.updateDetectedList();
             panel.updateTileList();
-            panel.updateTileCounter(detectedTiles.size, savedTiles.size);
             
-            // Wait for save to complete
             try {
               await saveTilesToStorage();
-              panel.updateStatus(`✅ Saved tile (${tileData.x}, ${tileData.y}) as reference`, '#4CAF50');
-              console.log(`💾 Saved tile ${tileKey} as reference`);
             } catch (error) {
-              panel.updateStatus(`❌ Failed to save tile (${tileData.x}, ${tileData.y})`, '#f44336');
-              console.error(`Failed to save tile ${tileKey}:`, error);
             }
           };
 
@@ -559,7 +478,7 @@
           const emptyMsg = document.createElement('div');
           emptyMsg.style.color = '#999';
           emptyMsg.style.fontStyle = 'italic';
-          emptyMsg.textContent = 'No reference tiles saved yet';
+          emptyMsg.textContent = 'No saved tiles';
           tileList.appendChild(emptyMsg);
           return;
         }
@@ -576,7 +495,6 @@
             tileData.enabled = checkbox.checked;
             panel.updateTileList();
             await saveTilesToStorage();
-            console.log(`Saved tile ${tileKey} ${checkbox.checked ? 'enabled' : 'disabled'}`);
           });
 
           const tileInfo = document.createElement('span');
@@ -596,7 +514,7 @@
           tileInfo.title = tooltip;
 
           const editBtn = createButton('✏️', 'tt-btn-blue tt-btn-small', {
-            title: 'Edit area selection'
+            title: 'Edit areas'
           });
           editBtn.addEventListener('click', () => openTileEditor(tileKey, tileData));
 
@@ -605,9 +523,7 @@
             savedTiles.delete(tileKey);
             panel.updateTileList();
             panel.updateDetectedList();
-            panel.updateTileCounter(detectedTiles.size, savedTiles.size);
             await saveTilesToStorage();
-            console.log(`Saved tile ${tileKey} removed`);
           });
 
           tileItem.appendChild(checkbox);
@@ -620,33 +536,25 @@
     };
   })();
 
-  // Helper to load image from blob (with cleanup to prevent memory leaks)
   const loadImage = (blob) => {
     return new Promise((resolve, reject) => {
       const img = new Image();
       const url = URL.createObjectURL(blob);
       img.onload = () => {
-        URL.revokeObjectURL(url); // Clean up to prevent memory leak
+        URL.revokeObjectURL(url);
         resolve(img);
       };
       img.onerror = () => {
-        URL.revokeObjectURL(url); // Clean up even on error
+        URL.revokeObjectURL(url);
         reject(new Error('Failed to load image'));
       };
       img.src = url;
     });
   };
 
-  // Tile editor modal for selecting rectangle areas
   const openTileEditor = async (tileKey, tileData) => {
-    console.log(`📝 Opening tile editor for ${tileKey}`);
+    if (!tileData.selectedAreas) tileData.selectedAreas = [];
     
-    // Initialize selectedAreas if not exists
-    if (!tileData.selectedAreas) {
-      tileData.selectedAreas = [];
-    }
-    
-    // Create modal overlay
     const modal = document.createElement('div');
     modal.id = 'tile-editor-modal';
     modal.style.position = 'fixed';
@@ -705,7 +613,7 @@
     instructions.style.fontFamily = 'monospace';
     instructions.style.fontSize = '12px';
     instructions.style.color = '#666';
-    instructions.textContent = 'Drag to select areas | Pan mode to move image | Scroll/buttons to zoom';
+    instructions.textContent = 'Drag to select | Pan to move | Scroll to zoom';
     canvasSection.appendChild(instructions);
     
     // Zoom controls
@@ -747,7 +655,7 @@
     resetZoomBtn.style.fontFamily = 'monospace';
     
     const panModeBtn = document.createElement('button');
-    panModeBtn.textContent = '✋ Pan';
+    panModeBtn.textContent = 'Pan';
     panModeBtn.style.padding = '5px 10px';
     panModeBtn.style.border = 'none';
     panModeBtn.style.borderRadius = '4px';
@@ -805,12 +713,12 @@
         canvasContainer.style.cursor = 'grab';
         panModeBtn.style.backgroundColor = '#4CAF50';
         panModeBtn.style.color = 'white';
-        panModeBtn.textContent = '✋ Pan ON';
+        panModeBtn.textContent = 'Pan ON';
       } else {
         canvasContainer.style.cursor = 'crosshair';
         panModeBtn.style.backgroundColor = '#ddd';
         panModeBtn.style.color = 'black';
-        panModeBtn.textContent = '✋ Pan OFF';
+        panModeBtn.textContent = 'Pan';
       }
     };
     
@@ -840,7 +748,7 @@
     areasHeader.style.fontWeight = 'bold';
     areasHeader.style.marginBottom = '10px';
     areasHeader.style.color = '#333';
-    areasHeader.textContent = '📐 Selected Areas:';
+    areasHeader.textContent = 'Selected Areas:';
     areasSection.appendChild(areasHeader);
     
     const areasList = document.createElement('div');
@@ -898,7 +806,7 @@
         emptyMsg.style.color = '#999';
         emptyMsg.style.fontStyle = 'italic';
         emptyMsg.style.fontSize = '12px';
-        emptyMsg.textContent = 'No areas selected yet';
+        emptyMsg.textContent = 'No areas selected';
         areasList.appendChild(emptyMsg);
         return;
       }
@@ -918,7 +826,7 @@
         areaInfo.style.wordBreak = 'break-all';
         
         const deleteBtn = document.createElement('button');
-        deleteBtn.textContent = '🗑️ Delete';
+        deleteBtn.textContent = 'Delete';
         deleteBtn.style.padding = '2px 6px';
         deleteBtn.style.fontSize = '10px';
         deleteBtn.style.background = '#f44336';
@@ -1022,7 +930,6 @@
           currentRect = null;
           updateAreasList();
           redrawCanvas();
-          console.log(`📏 Added new area for ${tileKey}:`, tileData.selectedAreas[tileData.selectedAreas.length - 1]);
         } else {
           currentRect = null;
           redrawCanvas();
@@ -1077,7 +984,6 @@
       await saveTilesToStorage();
       panel.updateTileList();
       modal.remove();
-      console.log(`💾 Saved ${tileData.selectedAreas.length} areas for ${tileKey}`);
     });
     
     const cancelBtn = document.createElement('button');
@@ -1147,72 +1053,27 @@
     panel.detectBtn.textContent = isDetectMode ? 'Stop Detect' : 'Start Detect';
     panel.detectBtn.className = `tt-btn ${isDetectMode ? 'tt-btn-danger' : 'tt-btn-primary'}`;
     panel.detectBtn.style.width = '100%';
-    panel.updateStatus(
-      isDetectMode ? 'DETECT MODE: Browse map to find tiles for saving' : 'Detection stopped. Use saved reference tiles for overlay.',
-      isDetectMode ? '#4CAF50' : '#fff'
-    );
     
     detectedTiles.clear();
     panel.updateDetectedList();
-    panel.updateTileCounter(detectedTiles.size, savedTiles.size);
   });
 
-  // Auto-select functionality
-  let isAutoSelecting = false;
-
+  // Auto-select functionality - ONE batch per manual paint
   panel.autoSelectBtn.addEventListener('click', async (e) => {
     e.preventDefault();
     e.stopPropagation();
     
-    if (isAutoSelecting) {
-      isAutoSelecting = false;
-      autoSelectQueue = [];
-      currentColorId = null;
-      panel.autoSelectBtn.textContent = `🎨 Auto-Select (${getTotalDifferences()})`;
-      panel.autoSelectBtn.className = 'tt-btn tt-btn-purple';
-      panel.autoSelectBtn.style.width = '100%';
-      panel.updateStatus('Auto-select stopped', '#fff');
-      return;
-    }
-    
     if (pixelDifferences.size === 0) {
-      panel.updateStatus('No differences detected', '#f44336');
       return;
     }
     
-    isAutoSelecting = true;
-    panel.autoSelectBtn.textContent = '⏸️ Stop';
-    panel.autoSelectBtn.className = 'tt-btn tt-btn-danger';
-    panel.autoSelectBtn.style.width = '100%';
-    showDifferenceSummary();
+    // Enter waiting mode for auth tokens
+    isWaitingForAuth = true;
+    panel.autoSelectBtn.disabled = true;
+    panel.autoSelectBtn.textContent = '⏳ Waiting...';
   });
 
-  const getTotalDifferences = () => {
-    let total = 0;
-    pixelDifferences.forEach(pixels => total += pixels.length);
-    return total;
-  };
-
-  const showDifferenceSummary = () => {
-    const summary = [];
-    pixelDifferences.forEach((pixels, colorId) => {
-      const colorName = COLOR_PALETTE[colorId]?.name || 'Unknown';
-      summary.push(`Color ${colorId} (${colorName}): ${pixels.length} pixels`);
-    });
-    
-    panel.updateStatus(`Differences found:\n${summary.join('\n')}`, '#FFD700');
-    console.log('🎨 Pixel Differences Summary:', summary);
-    console.log('pixelDifferences:', pixelDifferences);
-    
-    // Start processing pixels
-    processNextPixel();
-  };
-
-  const processNextPixel = async () => {
-    if (!isAutoSelecting) {
-      return; // Stop if user clicked stop
-    }
-
+  const sendSingleBatch = async () => {
     // Group ALL remaining pixels by tile (across all colors)
     const pixelsByTile = new Map();
     
@@ -1235,12 +1096,8 @@
     });
     
     if (pixelsByTile.size === 0) {
-      isAutoSelecting = false;
-      panel.autoSelectBtn.textContent = `🎨 Auto-Select (0)`;
-      panel.autoSelectBtn.className = 'tt-btn tt-btn-purple';
-      panel.autoSelectBtn.style.width = '100%';
-      panel.updateStatus('✅ All pixels processed!', '#4CAF50');
-      console.log('✅ Finished processing all pixel differences');
+      panel.autoSelectBtn.textContent = `Paint (0)`;
+      panel.autoSelectBtn.disabled = true;
       return;
     }
     
@@ -1249,15 +1106,13 @@
     let totalPixelsInBatch = Array.from(firstTile.pixelsByColor.values())
       .reduce((sum, pixels) => sum + pixels.length, 0);
     
-    // Get batch size from user input (default 200)
-    const batchSizeValue = parseInt(panel.batchSizeInput.value) || 200;
-    const MAX_PIXELS_PER_BATCH = Math.max(1, Math.min(1000, batchSizeValue)); // Clamp between 1-1000
+    // Get batch size from user input (default 10)
+    const batchSizeValue = parseInt(panel.batchSizeInput.value) || 10;
+    const MAX_PIXELS_PER_BATCH = Math.max(1, Math.min(1000, batchSizeValue));
     let limitedPixelsByColor = new Map();
     let pixelCount = 0;
     
     if (totalPixelsInBatch > MAX_PIXELS_PER_BATCH) {
-      console.log(`⚠️ Tile has ${totalPixelsInBatch} pixels, limiting to ${MAX_PIXELS_PER_BATCH} per batch`);
-      
       // Take pixels from each color until we reach the limit
       for (const [colorId, pixels] of firstTile.pixelsByColor.entries()) {
         const remainingSpace = MAX_PIXELS_PER_BATCH - pixelCount;
@@ -1273,18 +1128,10 @@
       limitedPixelsByColor = firstTile.pixelsByColor;
     }
     
-    console.log(`📦 Processing tile (${firstTile.tileX}, ${firstTile.tileY}) with ${totalPixelsInBatch} pixels across ${limitedPixelsByColor.size} colors`);
-    
-    // Update status
-    const remaining = getTotalRemainingPixels();
-    panel.updateStatus(`Batch painting ${totalPixelsInBatch} pixels | ${remaining} total remaining`, '#FFD700');
-    
-    // Paint the batch (limited to 200 pixels)
+    // Paint the batch
     const result = await paintTileBatch(firstTile.tileX, firstTile.tileY, limitedPixelsByColor);
     
     if (result.success) {
-      console.log(`✅ Successfully painted ${result.painted} pixels on tile (${firstTile.tileX}, ${firstTile.tileY})`);
-      
       // Remove only the pixels that were actually painted from pixelDifferences
       limitedPixelsByColor.forEach((paintedPixels, colorId) => {
         const remainingPixels = pixelDifferences.get(colorId) || [];
@@ -1302,95 +1149,44 @@
         }
       });
       
-      // Continue with next batch after a delay
-      const delay = 3000 + Math.random() * 2000; // 3-5 seconds between batches
-      console.log(`⏳ Waiting ${Math.round(delay/1000)}s before next batch...`);
-      setTimeout(processNextPixel, delay);
+      // Clear auth tokens after successful batch (require fresh paint for next batch)
+      capturedToken = null;
+      capturedFingerprint = null;
+      capturedPawtectToken = null;
+      capturedHeaders = null;
+      isWaitingForAuth = false;
+      
+      const remaining = getTotalDifferences();
+      panel.updateAutoSelectBtn(remaining);
+      panel.autoSelectBtn.disabled = remaining === 0;
+      
     } else {
-      // Failed to paint - might need tokens
-      if (!capturedToken || !capturedFingerprint || !capturedPawtectToken) {
-        isAutoSelecting = false;
-        panel.autoSelectBtn.textContent = `🎨 Auto-Select (${getTotalRemainingPixels()})`;
-        panel.autoSelectBtn.className = 'tt-btn tt-btn-purple';
-        panel.autoSelectBtn.style.width = '100%';
-        panel.updateStatus('⚠️ Please paint ONE pixel manually first, then click Auto-Select again', '#FF9800');
-        console.warn('⚠️ Need to capture tokens - please paint one pixel manually');
-      } else {
-        console.error(`Failed to paint tile (${firstTile.tileX}, ${firstTile.tileY}), skipping this batch...`);
-        
-        // Remove failed pixels from queue (only the ones we tried to paint)
-        limitedPixelsByColor.forEach((failedPixels, colorId) => {
-          const remainingPixels = pixelDifferences.get(colorId) || [];
-          
-          // Create a Set of failed pixel coordinates for fast lookup
-          const failedCoords = new Set(failedPixels.map(p => `${p.x},${p.y}`));
-          
-          // Keep only pixels that were NOT in the failed batch
-          const newPixels = remainingPixels.filter(p => !failedCoords.has(`${p.x},${p.y}`));
-          
-          if (newPixels.length > 0) {
-            pixelDifferences.set(colorId, newPixels);
-          } else {
-            pixelDifferences.delete(colorId);
-          }
-        });
-        
-        // Use longer delay after failure in case it's Cloudflare  
-        const retryDelay = 8000 + Math.random() * 4000; // 8-12 seconds
-        console.log(`⏳ Waiting ${Math.round(retryDelay/1000)}s after failure (possible Cloudflare challenge)...`);
-        setTimeout(processNextPixel, retryDelay);
-      }
+      // Failed to paint - clear auth tokens and waiting mode
+      capturedToken = null;
+      capturedFingerprint = null;
+      capturedPawtectToken = null;
+      capturedHeaders = null;
+      isWaitingForAuth = false;
+      
+      // Re-enable button on failure
+      const remaining = getTotalDifferences();
+      panel.updateAutoSelectBtn(remaining);
+      panel.autoSelectBtn.disabled = false;
     }
   };
 
-  const getTotalRemainingPixels = () => {
+  // Helper to get total differences
+  const getTotalDifferences = () => {
     let total = 0;
-    pixelDifferences.forEach(pixels => {
-      total += pixels.length;
-    });
+    pixelDifferences.forEach(pixels => total += pixels.length);
     return total;
   };
 
-  const selectColor = (colorId) => {
-    try {
-      // Find and click the color button
-      const colorButton = document.querySelector(`#color-${colorId}`);
-      if (colorButton) {
-        colorButton.click();
-        const colorName = COLOR_PALETTE[colorId]?.name || 'Unknown';
-        console.log(`✅ Selected color ${colorId} (${colorName})`);
-      } else {
-        console.warn(`❌ Color button #color-${colorId} not found in DOM`);
-      }
-    } catch (error) {
-      console.error(`Error selecting color ${colorId}:`, error);
-    }
-  };
-
-  // Storage for captured tokens and headers
-  let capturedToken = null;
-  let capturedFingerprint = null;
-  let capturedPawtectToken = null;
-  let capturedHeaders = null;
-  
-  // Paint multiple pixels with multiple colors in a single request (all on same tile)
   const paintTileBatch = async (tileX, tileY, pixelsByColor) => {
     try {
-      let totalPixels = 0;
-      const colorNames = [];
-      pixelsByColor.forEach((pixels, colorId) => {
-        totalPixels += pixels.length;
-        const colorName = COLOR_PALETTE[colorId]?.name || `#${colorId}`;
-        colorNames.push(`${colorName}(${pixels.length})`);
-      });
-      
-      console.log(`🎨 Painting ${totalPixels} pixels on tile (${tileX},${tileY}): ${colorNames.join(', ')}`);
-      
       // Check if we have the required tokens
       if (!capturedToken || !capturedFingerprint || !capturedPawtectToken) {
-        console.warn('⚠️ Missing tokens - please paint one pixel manually first to capture tokens');
-        console.log(`Have: token=${!!capturedToken}, fp=${!!capturedFingerprint}, pawtect=${!!capturedPawtectToken}`);
-        return { success: false, painted: 0 };
+        return { success: false, painted: 0, error: 'auth', message: 'Missing auth tokens' };
       }
       
       // Build arrays of colors and coordinates
@@ -1427,9 +1223,6 @@
         headers['x-pawtect-variant'] = capturedHeaders['x-pawtect-variant'];
       }
       
-      console.log('Sending batch request with headers:', Object.keys(headers));
-      console.log('Payload:', JSON.stringify(payload));
-      
       // Make the API request
       const response = await fetch(`https://backend.wplace.live/s0/pixel/${tileX}/${tileY}`, {
         method: 'POST',
@@ -1440,58 +1233,41 @@
       
       if (response.ok) {
         const result = await response.json();
-        console.log(`✅ Batch painted! Response:`, result);
         return { success: true, painted: result.painted || totalPixels };
       } else {
-        console.error(`❌ Failed to paint batch: ${response.status} ${response.statusText}`);
         try {
           const errorData = await response.json();
-          console.error('Error response:', errorData);
           
-          // Check if it's a Cloudflare challenge
-          if (response.status === 403 && errorData.error === 'refresh') {
-            console.warn('🛡️ Cloudflare anti-bot protection triggered! Consider:');
-            console.warn('  1. Waiting longer between requests');
-            console.warn('  2. Painting pixels manually to refresh tokens');
-            console.warn('  3. Solving any Cloudflare challenges that appear');
+          // Check response status
+          if (response.status === 403) {
+            return { success: false, painted: 0, error: 'auth', message: 'Auth tokens invalid or expired' };
           }
+          
+          return { success: false, painted: 0, error: 'server', message: `Server error: ${errorData.error || response.statusText}` };
         } catch (e) {
           const errorText = await response.text();
-          console.error('Error response:', errorText);
+          return { success: false, painted: 0, error: 'unknown', message: `HTTP ${response.status}: ${errorText.substring(0, 100)}` };
         }
-        return { success: false, painted: 0 };
       }
       
     } catch (error) {
-      console.error(`❌ Error painting batch:`, error);
-      return { success: false, painted: 0 };
+      return { success: false, painted: 0, error: 'network', message: error.message };
     }
   };
 
   // Tile URL detection
   const isTileUrl = url => {
-    const result = typeof url === 'string' && url.includes('/s0/tiles/') && url.endsWith('.png');
-    if (result) {
-      console.log('🎯 Tile URL match found:', url);
-    }
-    return result;
+    return typeof url === 'string' && url.includes('/s0/tiles/') && url.endsWith('.png');
   };
 
   // Tile handling function
   const handleTileResponse = async (url, responseBlob) => {
     try {
-      console.log('🔍 Processing tile response for URL:', url);
-      
       const urlMatch = url.match(/\/s0\/tiles\/(\d+)\/(\d+)\.png/);
-      if (!urlMatch) {
-        console.warn('❌ URL regex failed for:', url);
-        return;
-      }
+      if (!urlMatch) return;
       
       const [, tileX, tileY] = urlMatch.map(Number);
       const tileKey = `${tileX},${tileY}`;
-      
-      console.log(`📍 Tile loaded: ${tileKey} (X=${tileX}, Y=${tileY})`);
       
       // Only update detected tiles when detect mode is enabled
       if (isDetectMode) {
@@ -1510,10 +1286,7 @@
       const savedTile = savedTiles.get(tileKey);
       if (savedTile?.savedImageBlob) {
         const hasChanges = await compareTileImages(responseBlob, savedTile.savedImageBlob);
-        if (hasChanges) {
-          console.log(`🔄 Changes detected in saved tile ${tileKey}!`);
-          panel.updateStatus(`Changes detected in tile (${tileX}, ${tileY})!`, '#ff4444');
-        }
+        // Tile comparison complete
       }
       
       // Update UI only if detect mode is enabled
@@ -1524,7 +1297,7 @@
       panel.updateTileList();
       
     } catch (error) {
-      console.error('❌ Error processing tile:', error);
+      // Silent error - tile processing failed
     }
   };
 
@@ -1576,7 +1349,6 @@
           capturedHeaders = {...init.headers};
           if (init.headers['x-pawtect-token']) {
             capturedPawtectToken = init.headers['x-pawtect-token'];
-            console.log('✅ Captured x-pawtect-token header');
           }
         }
         if (init?.body) {
@@ -1585,6 +1357,19 @@
             if (payload.t) capturedToken = payload.t;
             if (payload.fp) capturedFingerprint = payload.fp;
           } catch (e) {}
+        }
+        
+        // If we have all tokens and we're in waiting mode, auto-send the batch!
+        if (capturedToken && capturedFingerprint && capturedPawtectToken) {
+          if (isWaitingForAuth) {
+            isWaitingForAuth = false;
+            panel.autoSelectBtn.textContent = '⏳ Processing...';
+            
+            // Send batch after a short delay to ensure manual paint completes
+            setTimeout(async () => {
+              await sendSingleBatch();
+            }, 500);
+          }
         }
       } catch (e) {
         console.error('Error capturing tokens:', e);
@@ -1595,8 +1380,6 @@
     
     // Handle tile interception for overlay
     if (isTileUrl(url)) {
-      console.log('🎨 Intercepting tile:', url);
-      
       const clonedResponse = response.clone();
       const originalBlob = await clonedResponse.blob();
       await handleTileResponse(url, originalBlob);
@@ -1606,7 +1389,6 @@
         const [, tileX, tileY] = urlMatch.map(Number);
         const modifiedBlob = await processTileForOverlay(originalBlob, tileX, tileY);
         if (modifiedBlob) {
-          console.log('🔧 Modified tile for display:', `${tileX},${tileY}`);
           panel.updateAutoSelectBtn(getTotalDifferences());
           return new Response(modifiedBlob, {
             headers: response.headers,
@@ -1699,10 +1481,6 @@
   // Find color ID by RGB values - now O(1) instead of O(64)
   const findColorIdByRGB = (r, g, b) => colorLookupMap.get(`${r},${g},${b}`) || null;
   
-  // Store differences for auto-select feature
-  const pixelDifferences = new Map(); // colorId -> [{x, y, tileX, tileY}]
-  
-  // Clear differences for a tile
   const clearDifferencesForTile = (tileX, tileY) => {
     const tileKey = `${tileX},${tileY}`;
     pixelDifferences.forEach((pixels, colorId) => {
@@ -1892,12 +1670,9 @@
       document.body.appendChild(panel.element);
       panel.updateDetectedList();
       panel.updateTileList();
-      panel.updateTileCounter(detectedTiles.size, savedTiles.size);
       
       // Load saved tiles
       await loadTilesFromStorage(panel);
-      
-      console.log('🎯 WPlace Tile Tracker initialized');
     } else {
       setTimeout(initUI, 100);
     }
@@ -1909,10 +1684,5 @@
     initUI();
   }
 
-  console.log('🎯 WPlace Tile Tracker v1.1.0 loaded');
-  console.log('✨ Features: Multi-color batch painting with customizable batch size');
-  console.log('📝 Usage: Paint ONE pixel manually to capture tokens, then click Auto-Select');
-  console.log('🎛️ Tip: Adjust batch size (1-1000, default 200) for your needs');
-  console.log('🔧 v1.1.0: Performance optimizations, bug fixes, and cleaner code');
-
+  console.log('🎯 WPlace Tile Tracker v1.2.0');
 })();
